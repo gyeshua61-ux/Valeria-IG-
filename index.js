@@ -1,107 +1,129 @@
-import express from 'express';
-import fetch from 'node-fetch';
+'use strict';
+
+const {
+  default: makeWASocket,
+  useMultiFileAuthState,
+  DisconnectReason,
+  Browsers
+} = require('@whiskeysockets/baileys');
+const { Boom } = require('@hapi/boom');
+const express = require('express');
+const pino = require('pino');
 
 const app = express();
+const PORT = process.env.PORT || 3000;
+
 app.use(express.json());
 
-// ⚠️ CONFIGURA TUS DATOS AQUÍ
-const VERIFY_TOKEN = 'valeria_bot_123'; 
-const ACCESS_TOKEN = process.env.ACCESS_TOKEN || 'PEGA_AQUI_TU_TOKEN_DE_META';
+let sock = null;
+let pairingCodeRequested = false;
+let currentPairingCode = null;
+let botStatus = 'iniciando';
 
-app.get('/webhook', (req, res) => {
-    const mode = req.query['hub.mode'];
-    const token = req.query['hub.verify_token'];
-    const challenge = req.query['hub.challenge'];
-
-    if (mode === 'subscribe' && token === VERIFY_TOKEN) {
-        console.log('✅ WEBHOOK VERIFICADO');
-        res.status(200).send(challenge);
-    } else {
-        res.sendStatus(403);
-    }
+// Ruta web básica para que Railway sepa que el servicio está vivo
+app.get('/', (req, res) => {
+  res.json({
+    status: botStatus,
+    pairingCode: currentPairingCode,
+    message: 'Valeria WhatsApp Bot activo en Railway'
+  });
 });
 
-app.post('/webhook', async (req, res) => {
-    const body = req.body;
+// Ruta para solicitar el código de emparejamiento de 8 dígitos por HTTP
+// Ejemplo: https://tu-app.railway.app/pair?phone=5491122334455
+app.get('/pair', async (req, res) => {
+  const phoneNumber = req.query.phone;
+  if (!phoneNumber) {
+    return res.status(400).json({ error: 'Falta el parámetro phone (ej: ?phone=5491122334455)' });
+  }
 
-    if (body.object === 'instagram') {
-        res.status(200).send('EVENT_RECEIVED'); 
+  if (!sock) {
+    return res.status(500).json({ error: 'El socket de WhatsApp aún no está listo. Intenta de nuevo en unos segundos.' });
+  }
 
-        for (const entry of body.entry) {
-            for (const messagingEvent of entry.messaging) {
-                if (messagingEvent.message && !messagingEvent.message.is_echo) {
-                    const senderId = messagingEvent.sender.id;
-                    const messageText = messagingEvent.message.text;
-
-                    if (messageText) {
-                        console.log(`📩 Mensaje recibido: ${messageText}`);
-                        await procesarMensaje(senderId, messageText);
-                    }
-                }
-            }
-        }
+  try {
+    if (!sock.authState.creds.registered) {
+      // Damos un pequeño respiro antes de pedir el código
+      await new Promise(resolve => setTimeout(resolve, 3000));
+      const code = await sock.requestPairingCode(phoneNumber.replace(/[^0-9]/g, ''));
+      currentPairingCode = code;
+      return res.json({ success: true, pairingCode: code });
     } else {
-        res.sendStatus(404);
+      return res.json({ success: true, message: 'El bot ya está registrado y conectado.' });
     }
+  } catch (error) {
+    console.error('Error al generar código de emparejamiento:', error);
+    return res.status(500).json({ error: error.message });
+  }
 });
 
-async function procesarMensaje(senderId, textoUsuario) {
-    try {
-        // 🧠 AQUÍ ESTÁ EL "DICCIONARIO" Y LAS REGLAS DE PERSONALIDAD
-        const instruccion = `
-        Eres Valeria, una asistente virtual humana manejando la cuenta de Instagram de Yeshua. 
-        Tu objetivo es responder a los mensajes directos cuando Yeshua no está en línea.
-        
-        REGLAS ESTRICTAS DE COMPORTAMIENTO:
-        1. NUNCA repitas la misma frase de saludo. Varía entre "Hola", "Qué tal", "Hey", "Buenas", "Qué gusto saludarte".
-        2. Usa un vocabulario natural, fresco y variado. No uses respuestas de robot.
-        3. Si te preguntan por el clan, la guerra o la experiencia, responde con los datos del clan.
-        4. Si no sabes algo, di: "Déjame checar eso y te aviso" o "Yeshua te responderá en cuanto se conecte".
-        5. Sé breve, responde en 1 o 2 líneas máximo. Usa emojis de vez en cuando, pero no en todos los mensajes.
-        6. NUNCA digas "Soy una inteligencia artificial". Actúa como una asistente real.
+async function startWhatsApp() {
+  const { state, saveCreds } = await useMultiFileAuthState('./auth_info_baileys');
 
-        Mensaje del usuario: "${textoUsuario}"
-        `;
-        
-        // API de IA (Usando la que ya tenías, asegúrate de que funcione)
-        let urlIA = `https://api.delirius.store/ai/gpt?text=${encodeURIComponent(instruccion)}`; 
-        let resIA = await fetch(urlIA);
-        let jsonIA = await resIA.json();
-        
-        // Tomamos la respuesta de la IA
-        let respuestaIA = jsonIA.data || jsonIA.result || "¡Hola! En este momento no puedo responder, pero Yeshua te hablará pronto.";
+  sock = makeWASocket({
+    logger: pino({ level: 'silent' }),
+    printQRInTerminal: false,
+    auth: state,
+    browser: Browsers.macOS('Chrome')
+  });
 
-        await enviarMensaje(senderId, respuestaIA);
-    } catch (error) {
-        console.error('Error IA:', error);
-        await enviarMensaje(senderId, '¡Hola! Hubo un pequeño error de conexión. Yeshua te responderá en breve.');
+  sock.ev.on('creds.update', saveCreds);
+
+  sock.ev.on('connection.update', async (update) => {
+    const { connection, lastDisconnect } = update;
+
+    if (connection === 'close') {
+      const shouldReconnect = (lastDisconnect?.error instanceof Boom)?.output?.statusCode !== DisconnectReason.loggedOut;
+      botStatus = 'desconectado';
+      console.log('Conexión cerrada. ¿Reconectar?:', shouldReconnect);
+      if (shouldReconnect) {
+        startWhatsApp();
+      }
+    } else if (connection === 'open') {
+      botStatus = 'conectado';
+      currentPairingCode = null;
+      console.log('¡Valeria conectada a WhatsApp exitosamente!');
     }
-}
+  });
 
-async function enviarMensaje(recipientId, texto) {
-    const url = `https://graph.instagram.com/v20.0/me/messages?access_token=${ACCESS_TOKEN}`;
-    
-    const payload = {
-        recipient: { id: recipientId },
-        message: { text: texto }
-    };
+  // Tareas básicas: Manejador de mensajes entrantes
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify') return;
 
-    try {
-        const res = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
+    for (const msg of messages) {
+      if (!msg.message || msg.key.fromMe) continue;
+
+      const remoteJid = msg.key.remoteJid;
+      const messageText = 
+        msg.message.conversation || 
+        msg.message.extendedTextMessage?.text || '';
+
+      const text = messageText.trim().toLowerCase();
+      if (!text) continue;
+
+      console.log(`Mensaje recibido de ${remoteJid}: ${text}`);
+
+      // Comandos básicos
+      if (text === '/hola' || text === 'hola') {
+        await sock.sendMessage(remoteJid, { text: '¡Hola! Soy Valeria, tu bot de WhatsApp funcionando en Railway. 🚀 Escribe /ayuda para ver los comandos.' });
+      } else if (text === '/ayuda' || text === 'ayuda') {
+        await sock.sendMessage(remoteJid, { 
+          text: '📋 *Comandos disponibles de Valeria:*\n\n' +
+                '• /hola - Saludo inicial\n' +
+                '• /estado - Muestra el estado del bot\n' +
+                '• /hora - Muestra la hora actual del servidor' 
         });
-        const data = await res.json();
-        if (data.error) {
-            console.error('❌ Error Meta:', data.error);
-        } else {
-            console.log('✅ Mensaje enviado a IG');
-        }
-    } catch (error) {
-        console.error('❌ Error de red:', error);
+      } else if (text === '/estado') {
+        await sock.sendMessage(remoteJid, { text: `🟢 Estado del bot: *${botStatus}*\n☁️ Servidor: Railway` });
+      } else if (text === '/hora') {
+        const now = new Date().toLocaleString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires' });
+        await sock.sendMessage(remoteJid, { text: `🕒 Hora actual del servidor: ${now}` });
+      }
     }
+  });
 }
 
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`🚀 Valeria (Asistente IG) corriendo en puerto ${PORT}`));
+app.listen(PORT, () => {
+  console.log(`Servidor HTTP corriendo en el puerto ${PORT}`);
+  startWhatsApp();
+});
